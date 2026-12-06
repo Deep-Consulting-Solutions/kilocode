@@ -1,56 +1,155 @@
 /**
  * TaskToolExpanded component
- * Registers a custom "task" tool renderer that matches the v1.0.25 layout:
- * a BasicTool open by default with a compact scrollable list of child tool calls,
- * each shown as: icon + title + subtitle.
+ * Registers a custom "task" tool renderer with a compact scrollable list of
+ * child tool calls. Running tasks open immediately; completed tasks load their
+ * child details only when expanded.
  *
  * Call registerExpandedTaskTool() once at app startup to activate.
  */
 
-import { Component, createEffect, createMemo, For, Match, Show, Switch } from "solid-js"
+import { Component, createEffect, createMemo, createSignal, Index, Show, on, onCleanup } from "solid-js"
 import { ToolRegistry, ToolProps, getToolInfo } from "@kilocode/kilo-ui/message-part"
-import { BasicTool } from "@kilocode/kilo-ui/basic-tool"
-import { Button } from "@kilocode/kilo-ui/button"
+import { BasicTool, initialOpen, rememberOpen } from "@kilocode/kilo-ui/basic-tool"
 import { Icon } from "@kilocode/kilo-ui/icon"
-import { useData } from "@kilocode/kilo-ui/context/data"
+import { AgentAvatar } from "@kilocode/kilo-ui/agent-avatar"
+import { IconButton } from "@kilocode/kilo-ui/icon-button"
+import { Markdown } from "@kilocode/kilo-ui/markdown"
+import { Tooltip } from "@kilocode/kilo-ui/tooltip"
+import { useLanguage } from "../../context/language"
 import { useI18n } from "@kilocode/kilo-ui/context/i18n"
 import { createAutoScroll } from "@kilocode/kilo-ui/hooks"
 import { useSession } from "../../context/session"
-import type { ToolPart, Message as SDKMessage } from "@kilocode/sdk/v2"
-
-/** Collect all tool parts from all assistant messages in a given session. */
-function getSessionToolParts(store: ReturnType<typeof useData>["store"], sessionId: string): ToolPart[] {
-  const messages = (store.message?.[sessionId] as SDKMessage[] | undefined)?.filter((m) => m.role === "assistant")
-  if (!messages) return []
-  const parts: ToolPart[] = []
-  for (const m of messages) {
-    const msgParts = store.part?.[m.id]
-    if (msgParts) {
-      for (const p of msgParts) {
-        if (p && p.type === "tool") parts.push(p as ToolPart)
-      }
-    }
-  }
-  return parts
-}
+import { useVSCode } from "../../context/vscode"
+import { useWorktreeMode } from "../../context/worktree-mode"
+import { childID, latestTaskPart } from "../../context/session-utils"
+import { useConfig } from "../../context/config"
+import { openSubagent } from "./open-subagent"
+import {
+  showChildPromotion,
+  taskAutoOpen,
+  taskAvatarStatus,
+  taskBackground,
+  taskResult,
+  taskRunning,
+  taskStoredOpen,
+  taskVisible,
+} from "./task-tool-state"
 
 const TaskToolRenderer: Component<ToolProps> = (props) => {
-  const data = useData()
   const i18n = useI18n()
+  const language = useLanguage()
   const session = useSession()
+  const { features } = useConfig()
+  const vscode = useVSCode()
+  const worktree = useWorktreeMode()
 
-  const childSessionId = () => props.metadata.sessionId as string | undefined
+  const childSessionId = () =>
+    childID({
+      type: "tool",
+      tool: props.tool,
+      metadata: props.partMetadata as { sessionId?: string } | undefined,
+      state: { metadata: props.metadata as { sessionId?: string } },
+    })
 
-  const running = createMemo(() => props.status === "pending" || props.status === "running")
+  const promotable = createMemo(() =>
+    showChildPromotion(
+      childSessionId(),
+      props.partMetadata as Record<string, unknown> | undefined,
+      props.metadata as Record<string, unknown> | undefined,
+      session.allStatusMap(),
+      features().backgroundSubagents,
+      props.readonly,
+      latestTaskPart(
+        props.partID,
+        childSessionId(),
+        session.currentSessionID() ? session.getSessionToolParts(session.currentSessionID()!) : [],
+      ),
+    ),
+  )
 
-  // Sync child session into store whenever we have a sessionId
-  createEffect(() => {
+  const running = createMemo(() => taskRunning(props.status))
+  // Background task cards stay collapsed: they must not auto-open or show the
+  // "Starting..." status, which would flicker the transcript as the child runs.
+  // The input carries `background` from the first part update; promoted tasks
+  // only gain the state metadata flag later.
+  const backgroundTask = createMemo(() => taskBackground(props.input, props.partMetadata, props.metadata))
+  const avatar = createMemo(() => {
     const id = childSessionId()
+    return taskAvatarStatus(id, props.status, session.allStatusMap())
+  })
+  // The avatar shimmers until the child session id is known, then plays a
+  // one-shot resolve into the identity glyph. Only an actual unknown-to-known
+  // transition sets this, so a virtualized remount that starts with the id
+  // already known shows the resolved glyph without replaying the animation.
+  const [resolved, setResolved] = createSignal(false)
+  createEffect(
+    on(
+      childSessionId,
+      (id, prev) => {
+        if (id && !prev) setResolved(true)
+      },
+      { defer: true },
+    ),
+  )
+  // Auto-open only once the call is running: a pending call cannot yet tell a
+  // background task from a foreground one, and a background card must never
+  // open on its own.
+  const auto = () => taskAutoOpen(props.status, backgroundTask())
+  // BasicTool's forceOpen effect only fires onOpenChange on a false->true
+  // transition — a virtualized remount that starts with forceOpen already
+  // true never transitions, so this local signal must also seed itself from
+  // forceOpen directly, or the child list/result below stays hidden even
+  // though the accordion itself renders open.
+  const [open, setOpen] = createSignal(
+    initialOpen({
+      tool: props.tool,
+      partID: props.partID,
+      defaultOpen: auto(),
+      forceOpen: props.forceOpen,
+    }),
+  )
+  // The open state is controlled so the card settles once the input arrives.
+  // A stored preference, a search match, or a manual toggle wins over it.
+  // A stored open state means this card was mounted before while open
+  // (virtualizer handoff, session switch). Mount its body synchronously then: a
+  // deferred body paints one frame at header height, and the shorter transcript
+  // pulls the pinned scroll position up before the body lands. A stored closed
+  // state keeps the deferred mount so a collapsed body is not built.
+  const stored = initialOpen({ tool: props.tool, partID: props.partID })
+  const [touched, setTouched] = createSignal(!!props.forceOpen || stored !== undefined)
+  const change = (value: boolean) => {
+    setTouched(true)
+    setOpen(value)
+  }
+  // Persist the open state so the card survives a remount. Once the task
+  // completes `auto()` is false, so a card handed from the live tail to the
+  // virtualizer would otherwise remount collapsed and shrink the transcript
+  // by its full height in one frame.
+  createEffect(() => {
+    const next = taskStoredOpen(auto(), backgroundTask(), touched())
+    if (next === undefined) return
+    setOpen(next)
+    rememberOpen({ tool: props.tool, partID: props.partID }, next)
+  })
+
+  let synced: string | undefined
+  createEffect(() => {
+    const id = taskVisible(open(), childSessionId())
+    if (synced === id) return
+    if (synced) session.unsyncSession(synced)
+    synced = id
     if (!id) return
     session.syncSession(id)
   })
+  onCleanup(() => {
+    if (synced) session.unsyncSession(synced)
+  })
 
-  const title = createMemo(() => i18n.t("ui.tool.agent", { type: props.input.subagent_type || props.tool }))
+  const title = createMemo(() =>
+    props.input.subagent_type
+      ? i18n.t("ui.tool.agent", { type: props.input.subagent_type })
+      : i18n.t("ui.tool.agent.default"),
+  )
 
   const description = createMemo(() => {
     const val = props.input.description
@@ -61,149 +160,191 @@ const TaskToolRenderer: Component<ToolProps> = (props) => {
   const childToolParts = createMemo(() => {
     const id = childSessionId()
     if (!id) return []
-    return getSessionToolParts(data.store, id)
+    return session.getSessionToolParts(id)
   })
 
-  // Permission from child session
-  const childPermission = createMemo(() => {
+  const childToolCount = createMemo(() => {
     const id = childSessionId()
-    if (!id) return undefined
-    const perms = data.store.permission?.[id] as unknown[]
-    return (perms as PermissionRequest[] | undefined)?.[0]
+    return id ? session.getSessionToolCount(id) : 0
   })
 
-  const childToolPart = createMemo(() => {
-    const perm = childPermission()
-    if (!perm || !perm.tool) return undefined
-    const id = childSessionId()
-    if (!id) return undefined
-    const messages = (data.store.message?.[id] as SDKMessage[] | undefined) ?? []
-    const msg = [...messages].reverse().find((m: SDKMessage) => m.id === perm.tool!.messageID)
-    if (!msg) return undefined
-    const parts = (data.store.part?.[msg.id] as ToolPart[] | undefined) ?? []
-    return parts.find((p) => p.type === "tool" && p.callID === perm.tool!.callID) as ToolPart | undefined
+  const result = createMemo(() => taskResult(props.output, childSessionId()))
+
+  createEffect((prev: string | undefined) => {
+    const id = taskVisible(open(), childSessionId())
+    if (prev && prev !== id) vscode.postMessage({ type: "streamSessionVisible", sessionID: prev, visible: false })
+    if (id && id !== prev) vscode.postMessage({ type: "streamSessionVisible", sessionID: id, visible: true })
+    return id
   })
 
-  const respond = (response: "once" | "always" | "reject") => {
-    const perm = childPermission()
-    if (!perm || !data.respondToPermission) return
-    data.respondToPermission({
-      sessionID: perm.sessionID,
-      permissionID: perm.id,
-      response,
-    })
-  }
+  onCleanup(() => {
+    const id = taskVisible(open(), childSessionId())
+    if (id) vscode.postMessage({ type: "streamSessionVisible", sessionID: id, visible: false })
+  })
 
   const autoScroll = createAutoScroll({
     working: running,
-    overflowAnchor: "auto",
   })
+  let view: HTMLDivElement | undefined
+  let body: HTMLDivElement | undefined
+  const viewport = (el: HTMLDivElement) => {
+    view = el
+    autoScroll.scrollRef(running() ? el : undefined)
+    if (!running()) el.scrollTop = 0
+  }
+  const content = (el: HTMLDivElement) => {
+    body = el
+    autoScroll.contentRef(running() ? el : undefined)
+  }
 
-  const trigger = () => (
-    <div data-slot="basic-tool-tool-info-structured">
-      <div data-slot="basic-tool-tool-info-main">
-        <span data-slot="basic-tool-tool-title" class="capitalize">
-          {title()}
-        </span>
-        <Show when={description()}>
-          <span data-slot="basic-tool-tool-subtitle">{description()}</span>
-        </Show>
-      </div>
-    </div>
+  createEffect(
+    on(running, (active) => {
+      autoScroll.scrollRef(active ? view : undefined)
+      autoScroll.contentRef(active ? body : undefined)
+    }),
   )
 
-  // Render the child tool card that triggered a permission (shown when permission is pending)
-  const renderChildToolCard = () => {
-    const part = childToolPart()
-    if (!part) return null
-    const render = ToolRegistry.render(part.tool)
-    if (!render) return null
-    const metadata = (part.state as { metadata?: Record<string, unknown> })?.metadata ?? {}
-    const input = part.state?.input ?? {}
-    const output = (part.state as { output?: string })?.output
-    return render({
-      input: input as Record<string, unknown>,
-      tool: part.tool,
-      metadata: metadata as Record<string, unknown>,
-      output,
-      status: part.state.status,
-      defaultOpen: true,
+  const openInTab = (e: MouseEvent) => {
+    e.stopPropagation()
+    const id = childSessionId()
+    if (!id) return
+    openSubagent({
+      sessionID: id,
+      title: description(),
+      parentSessionID: session.currentSessionID(),
+      worktree: !!worktree,
+      post: vscode.postMessage,
     })
   }
 
-  return (
-    <div data-component="tool-part-wrapper" data-permission={!!childPermission()}>
-      <Switch>
-        {/* Branch 1: pending permission from child session */}
-        <Match when={childPermission()}>
-          <>
-            <Show when={childToolPart()} fallback={<BasicTool icon="task" defaultOpen trigger={trigger()} />}>
-              {renderChildToolCard()}
-            </Show>
-            <div data-component="permission-prompt">
-              <div data-slot="permission-actions">
-                <Button variant="ghost" size="small" onClick={() => respond("reject")}>
-                  {i18n.t("ui.permission.deny")}
-                </Button>
-                <Button variant="secondary" size="small" onClick={() => respond("always")}>
-                  {i18n.t("ui.permission.allowAlways")}
-                </Button>
-                <Button variant="primary" size="small" onClick={() => respond("once")}>
-                  {i18n.t("ui.permission.allowOnce")}
-                </Button>
-              </div>
-              <p data-slot="permission-hint">{i18n.t("ui.permission.sessionHint")}</p>
-            </div>
-          </>
-        </Match>
+  const background = (e: MouseEvent) => {
+    e.stopPropagation()
+    const id = session.currentSessionID()
+    const child = childSessionId()
+    if (id && child) vscode.postMessage({ type: "promoteBackgroundJob", jobID: child, sessionID: id })
+  }
 
-        {/* Branch 2: normal — compact list of child tool calls */}
-        <Match when={true}>
-          <BasicTool icon="task" status={props.status} trigger={trigger()} defaultOpen>
-            <div
-              ref={autoScroll.scrollRef}
-              onScroll={autoScroll.handleScroll}
-              data-component="tool-output"
-              data-scrollable
-            >
-              <div ref={autoScroll.contentRef} data-component="task-tools">
-                <For each={childToolParts()}>
-                  {(item) => {
-                    const info = createMemo(() => getToolInfo(item.tool, item.state?.input))
-                    const subtitle = createMemo(() => {
-                      if (info().subtitle) return info().subtitle
-                      const state = item.state as { status: string; title?: string }
-                      if (state.status === "completed" || state.status === "running") {
-                        return state.title
-                      }
-                      return undefined
-                    })
-                    return (
-                      <div data-slot="task-tool-item">
-                        <Icon name={info().icon} size="small" />
-                        <span data-slot="task-tool-title">{info().title}</span>
-                        <Show when={subtitle()}>
-                          <span data-slot="task-tool-subtitle">{subtitle()}</span>
-                        </Show>
-                      </div>
-                    )
-                  }}
-                </For>
-              </div>
-            </div>
-          </BasicTool>
-        </Match>
-      </Switch>
+  // Stop only this sub-agent and anything it started. The parent keeps running
+  // and receives the cancelled task result.
+  const stop = (e: MouseEvent) => {
+    e.stopPropagation()
+    const child = childSessionId()
+    if (child) vscode.postMessage({ type: "abort", sessionID: child, scope: "tree" })
+  }
+  const stoppable = () => !props.readonly && !!childSessionId() && avatar() === "running"
+
+  const openLabel = createMemo(() => (worktree ? language.t("task.open.panel") : language.t("task.open.tab")))
+
+  const trigger = () => (
+    <div data-slot="basic-tool-tool-info-structured" data-component="task-tool-heading">
+      <div data-slot="basic-tool-tool-info-main">
+        <span data-slot="basic-tool-tool-title" title={description() || title()}>
+          {description() || title()}
+        </span>
+        <Show when={description() || childToolCount() > 0}>
+          <span data-slot="basic-tool-tool-subtitle">
+            {description() ? title() : undefined}
+            <Show when={childToolCount() > 0}>
+              {description() ? " " : ""}({childToolCount()})
+            </Show>
+          </span>
+        </Show>
+      </div>
+      <Show when={childSessionId()}>
+        <Show when={stoppable()}>
+          <Tooltip value={language.t("task.stop")} placement="top">
+            <IconButton
+              icon="stop"
+              size="small"
+              variant="ghost"
+              data-slot="task-tool-stop"
+              aria-label={language.t("task.stop")}
+              onClick={stop}
+            />
+          </Tooltip>
+        </Show>
+        <Show when={features().backgroundSubagents && promotable()}>
+          <Tooltip value={language.t("task.backgroundAgents.continueInBackground")} placement="top">
+            <IconButton
+              icon="arrow-down-to-line"
+              size="small"
+              variant="ghost"
+              aria-label={language.t("task.backgroundAgents.continueInBackground")}
+              onClick={background}
+            />
+          </Tooltip>
+        </Show>
+        <Tooltip value={openLabel()} placement="top">
+          <IconButton
+            icon="square-arrow-top-right"
+            size="small"
+            variant="ghost"
+            aria-label={openLabel()}
+            onClick={openInTab}
+          />
+        </Tooltip>
+      </Show>
     </div>
   )
-}
 
-// Minimal PermissionRequest shape we need
-interface PermissionRequest {
-  id: string
-  sessionID: string
-  tool?: { messageID: string; callID: string }
-  metadata?: Record<string, unknown>
+  return (
+    <div data-component="tool-part-wrapper">
+      <BasicTool
+        icon="task"
+        iconNode={
+          <span
+            data-slot="task-agent-avatar"
+            data-clickable={childSessionId() ? "true" : undefined}
+            data-resolve={resolved() ? "true" : undefined}
+            title={childSessionId() ? openLabel() : undefined}
+            onClick={childSessionId() ? openInTab : undefined}
+          >
+            <AgentAvatar id={childSessionId() ?? ""} status={avatar()} />
+          </span>
+        }
+        status={props.status}
+        tool={props.tool}
+        partID={props.partID}
+        trigger={trigger()}
+        defaultOpen={auto()}
+        open={open()}
+        forceOpen={props.forceOpen}
+        defer={stored !== true}
+        onOpenChange={change}
+      >
+        <div ref={viewport} onScroll={autoScroll.handleScroll} data-component="tool-output" data-scrollable>
+          <div ref={content} data-component="task-tools">
+            <Show when={running() && childToolCount() === 0 && !backgroundTask()}>
+              <div data-slot="task-tool-item" data-state="starting">
+                <span data-slot="task-tool-title">{language.t("session.messages.taskStarting")}</span>
+              </div>
+            </Show>
+            <Show when={result()}>{(text) => <Markdown text={text()} />}</Show>
+            <Index each={childToolParts()}>
+              {(item) => {
+                const info = createMemo(() => getToolInfo(item().tool, item().state?.input))
+                const subtitle = createMemo(() => {
+                  if (info().subtitle) return info().subtitle
+                  const state = item().state as { status: string; title?: string }
+                  if (state.status === "completed" || state.status === "running") return state.title
+                  return undefined
+                })
+                return (
+                  <div data-slot="task-tool-item">
+                    <Icon name={info().icon} size="small" />
+                    <span data-slot="task-tool-title">{info().title}</span>
+                    <Show when={subtitle()}>
+                      <span data-slot="task-tool-subtitle">{subtitle()}</span>
+                    </Show>
+                  </div>
+                )
+              }}
+            </Index>
+          </div>
+        </div>
+      </BasicTool>
+    </div>
+  )
 }
 
 /**

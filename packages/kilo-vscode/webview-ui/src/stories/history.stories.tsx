@@ -9,10 +9,13 @@ import { DialogProvider } from "@kilocode/kilo-ui/context/dialog"
 import { DataProvider } from "@kilocode/kilo-ui/context/data"
 import { DiffComponentProvider } from "@kilocode/kilo-ui/context/diff"
 import { CodeComponentProvider } from "@kilocode/kilo-ui/context/code"
+import { FileComponentProvider } from "@kilocode/kilo-ui/context/file"
 import { MarkedProvider } from "@kilocode/kilo-ui/context/marked"
-import { I18nProvider } from "@kilocode/kilo-ui/context"
+import { I18nProvider, pluralCategory, pluralKey } from "@kilocode/kilo-ui/context"
+import type { UiI18nPluralKey } from "@kilocode/kilo-ui/context"
 import { Diff } from "@kilocode/kilo-ui/diff"
 import { Code } from "@kilocode/kilo-ui/code"
+import { File } from "@kilocode/kilo-ui/file"
 import { VSCodeProvider } from "../context/vscode"
 import { ServerProvider } from "../context/server"
 import { ConfigProvider } from "../context/config"
@@ -22,12 +25,16 @@ import { LanguageContext } from "../context/language"
 import { dict as uiEn } from "@kilocode/kilo-ui/i18n/en"
 import { dict as appEn } from "../i18n/en"
 import { dict as kiloEn } from "@kilocode/kilo-i18n/en"
+import { resolveTemplate } from "../context/language-utils"
 import SessionList from "../components/history/SessionList"
+import HistoryView from "../components/history/HistoryView"
 
 const dict: Record<string, string> = { ...appEn, ...uiEn, ...kiloEn }
-function t(key: string) {
-  return dict[key] ?? key
+function t(key: string, params?: Record<string, string | number | boolean | undefined>) {
+  return resolveTemplate(dict[key] ?? key, params)
 }
+const plural = (key: UiI18nPluralKey, count: number, params?: Record<string, string | number | boolean>) =>
+  t(pluralKey(key, pluralCategory("en", count)), { ...params, count })
 function noop() {}
 
 const now = new Date().toISOString()
@@ -52,7 +59,7 @@ const WithSessions: ParentComponent<{ sessions?: typeof mockSessions }> = (props
     status: () => "idle" as const,
     statusInfo: () => ({ type: "idle" }),
     statusText: () => undefined,
-    busySince: () => undefined,
+    busyTiming: () => undefined,
     loading: () => false,
     messages: () => [],
     userMessages: () => [],
@@ -64,23 +71,23 @@ const WithSessions: ParentComponent<{ sessions?: typeof mockSessions }> = (props
     permissions: () => [],
     questions: () => [],
     questionErrors: () => new Set<string>(),
+    scopedPermissions: () => [] as any[],
+    scopedQuestions: () => [] as any[],
     selected: () => ({ providerID: "kilo", modelID: "anthropic/claude-sonnet-4-6" }),
     selectModel: noop,
-    hasModelOverride: () => false,
-    clearModelOverride: noop,
-    totalCost: () => 0,
+    costBreakdown: () => [],
     contextUsage: () => undefined,
     agents: () => [{ name: "code", description: "Code mode", mode: "primary" as const }],
     selectedAgent: () => "code",
     selectAgent: noop,
     getSessionAgent: () => "code",
-    getSessionModel: () => ({ providerID: "kilo", modelID: "anthropic/claude-sonnet-4-6" }),
     setSessionModel: noop,
     setSessionAgent: noop,
+    setSessionVariant: noop,
     variantList: () => [],
     currentVariant: () => undefined,
     selectVariant: noop,
-    sendMessage: noop,
+    sendMessage: () => true,
     abort: noop,
     compact: noop,
     respondToPermission: noop,
@@ -89,6 +96,9 @@ const WithSessions: ParentComponent<{ sessions?: typeof mockSessions }> = (props
     createSession: noop,
     clearCurrentSession: noop,
     loadSessions: noop,
+    loadMoreSessions: noop,
+    sessionsHasMore: () => false,
+    sessionsLoadingMore: () => false,
     selectSession: noop,
     deleteSession: noop,
     renameSession: noop,
@@ -100,39 +110,43 @@ const WithSessions: ParentComponent<{ sessions?: typeof mockSessions }> = (props
   return (
     <VSCodeProvider>
       <ServerProvider>
-        <ConfigProvider>
-          <ProviderProvider>
-            <DialogProvider>
+        <DialogProvider>
+          <ConfigProvider>
+            <ProviderProvider>
               <LanguageContext.Provider value={{ locale, setLocale: noop, userOverride: () => "" as any, t }}>
-                <I18nProvider value={{ locale: () => "en", t }}>
+                <I18nProvider value={{ locale: () => "en", t, plural }}>
                   <SessionContext.Provider value={session as any}>
                     <DataProvider
                       data={{
-                        session: sessions,
+                        session: sessions as any,
                         session_status: {},
                         session_diff: {},
                         message: {},
                         part: {},
-                        permission: {},
-                        question: {},
-                        provider: { all: [], connected: false, default: {} },
+                        provider: {
+                          all: new Map(),
+                          connected: [] as string[],
+                          default: {} as any,
+                        },
                       }}
                       directory="/project/"
                     >
                       <DiffComponentProvider component={Diff}>
                         <CodeComponentProvider component={Code}>
-                          <MarkedProvider>
-                            <div style={{ padding: "12px" }}>{props.children}</div>
-                          </MarkedProvider>
+                          <FileComponentProvider component={File}>
+                            <MarkedProvider>
+                              <div style={{ padding: "12px" }}>{props.children}</div>
+                            </MarkedProvider>
+                          </FileComponentProvider>
                         </CodeComponentProvider>
                       </DiffComponentProvider>
                     </DataProvider>
                   </SessionContext.Provider>
                 </I18nProvider>
               </LanguageContext.Provider>
-            </DialogProvider>
-          </ProviderProvider>
-        </ConfigProvider>
+            </ProviderProvider>
+          </ConfigProvider>
+        </DialogProvider>
       </ServerProvider>
     </VSCodeProvider>
   )
@@ -145,13 +159,54 @@ const meta: Meta = {
 export default meta
 type Story = StoryObj
 
+const SessionListDemo = () => {
+  const [selected, setSelected] = createSignal("")
+
+  return (
+    <WithSessions sessions={mockSessions as any}>
+      <div style={{ height: "500px" }}>
+        <SessionList onSelectSession={setSelected} />
+        <output class="sr-only" data-slot="selected-session">
+          {selected()}
+        </output>
+      </div>
+    </WithSessions>
+  )
+}
+
 export const WithItems: Story = {
   name: "With sessions",
+  render: () => <SessionListDemo />,
+}
+
+export const Sources: Story = {
+  name: "Local and cloud sources",
   render: () => (
     <WithSessions sessions={mockSessions as any}>
       <div style={{ height: "500px" }}>
-        <SessionList onSelectSession={noop} />
+        <HistoryView onSelectSession={noop} onBack={noop} />
       </div>
     </WithSessions>
   ),
+}
+
+const WorktreeSourcesDemo = () => {
+  const [selected, setSelected] = createSignal("")
+  const ids = new Set(["s1", "s3"])
+
+  return (
+    <WithSessions sessions={mockSessions as any}>
+      <div style={{ height: "500px" }}>
+        <HistoryView onSelectSession={setSelected} onBack={noop} worktreeSessionIds={() => ids} />
+        <output class="sr-only" data-slot="selected-session">
+          {selected()}
+        </output>
+      </div>
+    </WithSessions>
+  )
+}
+
+export const WorktreeSources: Story = {
+  name: "Current worktree source",
+  render: () => <WorktreeSourcesDemo />,
 }

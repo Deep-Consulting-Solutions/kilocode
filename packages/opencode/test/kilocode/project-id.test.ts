@@ -2,8 +2,9 @@ import { test, expect, describe } from "bun:test"
 import { tmpdir } from "../fixture/fixture"
 import path from "path"
 import fs from "fs/promises"
-import { Instance } from "../../src/project/instance"
+import { provideTestInstance, withTestInstance } from "../fixture/fixture"
 import { getKiloProjectId } from "../../src/kilocode/project-id"
+import { disposeInstance } from "../../src/effect/instance-registry"
 
 describe("project-id", () => {
   describe("normalization", () => {
@@ -16,7 +17,7 @@ describe("project-id", () => {
         },
       })
 
-      const id = await Instance.provide({
+      const id = await provideTestInstance({
         directory: tmp.path,
         fn: () => getKiloProjectId(),
       })
@@ -33,7 +34,7 @@ describe("project-id", () => {
         },
       })
 
-      const id = await Instance.provide({
+      const id = await provideTestInstance({
         directory: tmp.path,
         fn: () => getKiloProjectId(),
       })
@@ -49,7 +50,7 @@ describe("project-id", () => {
         },
       })
 
-      const id = await Instance.provide({
+      const id = await provideTestInstance({
         directory: tmp.path,
         fn: () => getKiloProjectId(),
       })
@@ -65,7 +66,7 @@ describe("project-id", () => {
         },
       })
 
-      const id = await Instance.provide({
+      const id = await provideTestInstance({
         directory: tmp.path,
         fn: () => getKiloProjectId(),
       })
@@ -82,7 +83,7 @@ describe("project-id", () => {
         },
       })
 
-      const id = await Instance.provide({
+      const id = await provideTestInstance({
         directory: tmp.path,
         fn: () => getKiloProjectId(),
       })
@@ -92,14 +93,14 @@ describe("project-id", () => {
   })
 
   describe("config file priority", () => {
-    test("uses project.id from .kilocode/config.json", async () => {
+    test("uses project.id from .kilo/config.json", async () => {
       await using tmp = await tmpdir({
         git: true,
         init: async (dir) => {
           // Create config with project ID
-          await fs.mkdir(path.join(dir, ".kilocode"), { recursive: true })
+          await fs.mkdir(path.join(dir, ".kilo"), { recursive: true })
           await Bun.write(
-            path.join(dir, ".kilocode", "config.json"),
+            path.join(dir, ".kilo", "config.json"),
             JSON.stringify({
               project: {
                 id: "my-custom-project",
@@ -112,7 +113,7 @@ describe("project-id", () => {
         },
       })
 
-      const id = await Instance.provide({
+      const id = await provideTestInstance({
         directory: tmp.path,
         fn: () => getKiloProjectId(),
       })
@@ -120,13 +121,59 @@ describe("project-id", () => {
       expect(id).toBe("my-custom-project")
     })
 
-    test("normalizes git URL in config file project.id", async () => {
+    test("falls back to .kilocode/config.json when .kilo/config.json is absent", async () => {
       await using tmp = await tmpdir({
         git: true,
         init: async (dir) => {
           await fs.mkdir(path.join(dir, ".kilocode"), { recursive: true })
           await Bun.write(
             path.join(dir, ".kilocode", "config.json"),
+            JSON.stringify({
+              project: {
+                id: "legacy-project",
+              },
+            }),
+          )
+        },
+      })
+
+      const id = await provideTestInstance({
+        directory: tmp.path,
+        fn: () => getKiloProjectId(),
+      })
+
+      expect(id).toBe("legacy-project")
+    })
+
+    test("prefers .kilo/config.json over .kilocode/config.json", async () => {
+      await using tmp = await tmpdir({
+        git: true,
+        init: async (dir) => {
+          await fs.mkdir(path.join(dir, ".kilo"), { recursive: true })
+          await Bun.write(path.join(dir, ".kilo", "config.json"), JSON.stringify({ project: { id: "new-project" } }))
+          await fs.mkdir(path.join(dir, ".kilocode"), { recursive: true })
+          await Bun.write(
+            path.join(dir, ".kilocode", "config.json"),
+            JSON.stringify({ project: { id: "old-project" } }),
+          )
+        },
+      })
+
+      const id = await provideTestInstance({
+        directory: tmp.path,
+        fn: () => getKiloProjectId(),
+      })
+
+      expect(id).toBe("new-project")
+    })
+
+    test("normalizes git URL in config file project.id", async () => {
+      await using tmp = await tmpdir({
+        git: true,
+        init: async (dir) => {
+          await fs.mkdir(path.join(dir, ".kilo"), { recursive: true })
+          await Bun.write(
+            path.join(dir, ".kilo", "config.json"),
             JSON.stringify({
               project: {
                 id: "https://github.com/Kilo-Org/another-repo.git",
@@ -136,7 +183,7 @@ describe("project-id", () => {
         },
       })
 
-      const id = await Instance.provide({
+      const id = await provideTestInstance({
         directory: tmp.path,
         fn: () => getKiloProjectId(),
       })
@@ -148,9 +195,9 @@ describe("project-id", () => {
       await using tmp = await tmpdir({
         git: true,
         init: async (dir) => {
-          await fs.mkdir(path.join(dir, ".kilocode"), { recursive: true })
+          await fs.mkdir(path.join(dir, ".kilo"), { recursive: true })
           await Bun.write(
-            path.join(dir, ".kilocode", "config.json"),
+            path.join(dir, ".kilo", "config.json"),
             JSON.stringify({
               project: {
                 managedIndexingEnabled: true,
@@ -162,7 +209,7 @@ describe("project-id", () => {
         },
       })
 
-      const id = await Instance.provide({
+      const id = await provideTestInstance({
         directory: tmp.path,
         fn: () => getKiloProjectId(),
       })
@@ -174,9 +221,9 @@ describe("project-id", () => {
       await using tmp = await tmpdir({
         git: true,
         init: async (dir) => {
-          await fs.mkdir(path.join(dir, ".kilocode"), { recursive: true })
+          await fs.mkdir(path.join(dir, ".kilo"), { recursive: true })
           await Bun.write(
-            path.join(dir, ".kilocode", "config.json"),
+            path.join(dir, ".kilo", "config.json"),
             JSON.stringify({
               project: {
                 id: "",
@@ -188,7 +235,7 @@ describe("project-id", () => {
         },
       })
 
-      const id = await Instance.provide({
+      const id = await provideTestInstance({
         directory: tmp.path,
         fn: () => getKiloProjectId(),
       })
@@ -200,9 +247,9 @@ describe("project-id", () => {
       await using tmp = await tmpdir({
         git: true,
         init: async (dir) => {
-          await fs.mkdir(path.join(dir, ".kilocode"), { recursive: true })
+          await fs.mkdir(path.join(dir, ".kilo"), { recursive: true })
           await Bun.write(
-            path.join(dir, ".kilocode", "config.json"),
+            path.join(dir, ".kilo", "config.json"),
             JSON.stringify({
               project: {
                 id: "  my-project\n",
@@ -212,7 +259,7 @@ describe("project-id", () => {
         },
       })
 
-      const id = await Instance.provide({
+      const id = await provideTestInstance({
         directory: tmp.path,
         fn: () => getKiloProjectId(),
       })
@@ -224,9 +271,9 @@ describe("project-id", () => {
       await using tmp = await tmpdir({
         git: true,
         init: async (dir) => {
-          await fs.mkdir(path.join(dir, ".kilocode"), { recursive: true })
+          await fs.mkdir(path.join(dir, ".kilo"), { recursive: true })
           await Bun.write(
-            path.join(dir, ".kilocode", "config.json"),
+            path.join(dir, ".kilo", "config.json"),
             JSON.stringify({
               project: {
                 id: "  \n\t  ",
@@ -238,7 +285,7 @@ describe("project-id", () => {
         },
       })
 
-      const id = await Instance.provide({
+      const id = await provideTestInstance({
         directory: tmp.path,
         fn: () => getKiloProjectId(),
       })
@@ -251,7 +298,7 @@ describe("project-id", () => {
     test("returns undefined when no config and no git origin", async () => {
       await using tmp = await tmpdir({ git: true })
 
-      const id = await Instance.provide({
+      const id = await provideTestInstance({
         directory: tmp.path,
         fn: () => getKiloProjectId(),
       })
@@ -262,7 +309,7 @@ describe("project-id", () => {
     test("returns undefined for non-git directory", async () => {
       await using tmp = await tmpdir()
 
-      const id = await Instance.provide({
+      const id = await provideTestInstance({
         directory: tmp.path,
         fn: () => getKiloProjectId(),
       })
@@ -274,14 +321,14 @@ describe("project-id", () => {
       await using tmp = await tmpdir({
         git: true,
         init: async (dir) => {
-          await fs.mkdir(path.join(dir, ".kilocode"), { recursive: true })
-          await Bun.write(path.join(dir, ".kilocode", "config.json"), "{ invalid json")
+          await fs.mkdir(path.join(dir, ".kilo"), { recursive: true })
+          await Bun.write(path.join(dir, ".kilo", "config.json"), "{ invalid json")
 
           await Bun.$`git remote add origin https://github.com/Kilo-Org/handbook.git`.cwd(dir).quiet()
         },
       })
 
-      const id = await Instance.provide({
+      const id = await provideTestInstance({
         directory: tmp.path,
         fn: () => getKiloProjectId(),
       })
@@ -294,9 +341,9 @@ describe("project-id", () => {
       await using tmp = await tmpdir({
         git: true,
         init: async (dir) => {
-          await fs.mkdir(path.join(dir, ".kilocode"), { recursive: true })
+          await fs.mkdir(path.join(dir, ".kilo"), { recursive: true })
           await Bun.write(
-            path.join(dir, ".kilocode", "config.json"),
+            path.join(dir, ".kilo", "config.json"),
             JSON.stringify({
               project: {
                 id: 12345,
@@ -308,7 +355,7 @@ describe("project-id", () => {
         },
       })
 
-      const id = await Instance.provide({
+      const id = await provideTestInstance({
         directory: tmp.path,
         fn: () => getKiloProjectId(),
       })
@@ -319,26 +366,49 @@ describe("project-id", () => {
   })
 
   describe("caching", () => {
-    test("caches project ID per Instance", async () => {
-      await using tmp = await tmpdir({
-        git: true,
+    test("keeps project IDs isolated across active project contexts", async () => {
+      await using first = await tmpdir({
         init: async (dir) => {
-          await Bun.$`git remote add origin https://github.com/Kilo-Org/handbook.git`.cwd(dir).quiet()
+          await fs.mkdir(path.join(dir, ".kilo"), { recursive: true })
+          await Bun.write(path.join(dir, ".kilo", "config.json"), JSON.stringify({ project: { id: "first" } }))
+        },
+      })
+      await using second = await tmpdir({
+        init: async (dir) => {
+          await fs.mkdir(path.join(dir, ".kilo"), { recursive: true })
+          await Bun.write(path.join(dir, ".kilo", "config.json"), JSON.stringify({ project: { id: "second" } }))
         },
       })
 
-      const id1 = await Instance.provide({
-        directory: tmp.path,
-        fn: () => getKiloProjectId(),
+      const ids = await Promise.all([
+        withTestInstance({ directory: first.path, fn: () => getKiloProjectId() }),
+        withTestInstance({ directory: second.path, fn: () => getKiloProjectId() }),
+      ])
+
+      expect(ids).toEqual(["first", "second"])
+    })
+
+    test("invalidates the cached project ID when the instance is disposed", async () => {
+      await using tmp = await tmpdir({
+        init: async (dir) => {
+          await fs.mkdir(path.join(dir, ".kilo"), { recursive: true })
+          await Bun.write(path.join(dir, ".kilo", "config.json"), JSON.stringify({ project: { id: "first" } }))
+        },
       })
 
-      const id2 = await Instance.provide({
+      const ids = await provideTestInstance({
         directory: tmp.path,
-        fn: () => getKiloProjectId(),
+        fn: async (ctx) => {
+          const first = await getKiloProjectId()
+          await Bun.write(path.join(tmp.path, ".kilo", "config.json"), JSON.stringify({ project: { id: "second" } }))
+          const cached = await getKiloProjectId()
+          await disposeInstance(ctx.directory)
+          const refreshed = await getKiloProjectId()
+          return { first, cached, refreshed }
+        },
       })
 
-      expect(id1).toBe(id2)
-      expect(id1).toBe("handbook")
+      expect(ids).toEqual({ first: "first", cached: "first", refreshed: "second" })
     })
   })
 
@@ -351,7 +421,7 @@ describe("project-id", () => {
         },
       })
 
-      const id = await Instance.provide({
+      const id = await provideTestInstance({
         directory: tmp.path,
         fn: () => getKiloProjectId(),
       })
@@ -362,9 +432,9 @@ describe("project-id", () => {
     test("handles plain string project IDs from config", async () => {
       await using tmp = await tmpdir({
         init: async (dir) => {
-          await fs.mkdir(path.join(dir, ".kilocode"), { recursive: true })
+          await fs.mkdir(path.join(dir, ".kilo"), { recursive: true })
           await Bun.write(
-            path.join(dir, ".kilocode", "config.json"),
+            path.join(dir, ".kilo", "config.json"),
             JSON.stringify({
               project: {
                 id: "simple-name",
@@ -374,7 +444,7 @@ describe("project-id", () => {
         },
       })
 
-      const id = await Instance.provide({
+      const id = await provideTestInstance({
         directory: tmp.path,
         fn: () => getKiloProjectId(),
       })
@@ -386,9 +456,9 @@ describe("project-id", () => {
       const longId = "x".repeat(150)
       await using tmp = await tmpdir({
         init: async (dir) => {
-          await fs.mkdir(path.join(dir, ".kilocode"), { recursive: true })
+          await fs.mkdir(path.join(dir, ".kilo"), { recursive: true })
           await Bun.write(
-            path.join(dir, ".kilocode", "config.json"),
+            path.join(dir, ".kilo", "config.json"),
             JSON.stringify({
               project: {
                 id: longId,
@@ -398,7 +468,7 @@ describe("project-id", () => {
         },
       })
 
-      const id = await Instance.provide({
+      const id = await provideTestInstance({
         directory: tmp.path,
         fn: () => getKiloProjectId(),
       })

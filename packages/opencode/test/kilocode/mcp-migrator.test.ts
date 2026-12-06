@@ -1,7 +1,10 @@
-import { test, expect, describe } from "bun:test"
+import { test, expect, describe, spyOn } from "bun:test"
 import { McpMigrator } from "../../src/kilocode/mcp-migrator"
+import { KilocodePaths } from "../../src/kilocode/paths"
 import { tmpdir } from "../fixture/fixture"
+import os from "os"
 import path from "path"
+import fs from "fs/promises"
 
 describe("McpMigrator", () => {
   describe("convertServer", () => {
@@ -34,7 +37,7 @@ describe("McpMigrator", () => {
       })
     })
 
-    test("returns null for disabled servers", () => {
+    test("converts disabled servers with enabled: false", () => {
       const server: McpMigrator.KilocodeMcpServer = {
         command: "npx",
         args: ["-y", "some-package"],
@@ -43,7 +46,11 @@ describe("McpMigrator", () => {
 
       const result = McpMigrator.convertServer("disabled-server", server)
 
-      expect(result).toBeNull()
+      expect(result).toEqual({
+        type: "local",
+        command: ["npx", "-y", "some-package"],
+        enabled: false,
+      })
     })
 
     test("omits environment when env is empty object", () => {
@@ -125,6 +132,18 @@ describe("McpMigrator", () => {
       expect(result?.mcpServers.filesystem.args).toEqual(["-y", "@modelcontextprotocol/server-filesystem"])
     })
 
+    test("returns null for malformed JSON file instead of throwing", async () => {
+      await using tmp = await tmpdir({
+        init: async (dir) => {
+          await Bun.write(path.join(dir, "mcp_settings.json"), "{ not valid json !!!")
+        },
+      })
+
+      const result = await McpMigrator.readMcpSettings(path.join(tmp.path, "mcp_settings.json"))
+
+      expect(result).toBeNull()
+    })
+
     test("reads file with multiple servers", async () => {
       await using tmp = await tmpdir({
         init: async (dir) => {
@@ -157,14 +176,15 @@ describe("McpMigrator", () => {
       })
 
       expect(Object.keys(result.mcp)).toHaveLength(0)
+      expect(result.available).toBe(false)
       expect(result.warnings).toHaveLength(0)
       expect(result.skipped).toHaveLength(0)
     })
 
-    test("migrates servers from project .kilocode/mcp.json", async () => {
+    test("migrates servers from project .kilo/mcp.json", async () => {
       await using tmp = await tmpdir({
         init: async (dir) => {
-          const settingsDir = path.join(dir, ".kilocode")
+          const settingsDir = path.join(dir, ".kilo")
           await Bun.write(
             path.join(settingsDir, "mcp.json"),
             JSON.stringify({
@@ -185,16 +205,108 @@ describe("McpMigrator", () => {
       })
 
       expect(result.mcp).toHaveProperty("filesystem")
+      expect(result.available).toBe(true)
       expect(result.mcp.filesystem).toEqual({
         type: "local",
         command: ["npx", "-y", "@modelcontextprotocol/server-filesystem", "/home"],
       })
     })
 
-    test("skips disabled servers and records them", async () => {
+    test("reads from legacy .kilocode/mcp.json when .kilo/mcp.json is absent", async () => {
       await using tmp = await tmpdir({
         init: async (dir) => {
           const settingsDir = path.join(dir, ".kilocode")
+          await Bun.write(
+            path.join(settingsDir, "mcp.json"),
+            JSON.stringify({
+              mcpServers: {
+                legacy: {
+                  command: "node",
+                  args: ["legacy-server.js"],
+                },
+              },
+            }),
+          )
+        },
+      })
+
+      const result = await McpMigrator.migrate({
+        projectDir: tmp.path,
+        skipGlobalPaths: true,
+      })
+
+      expect(result.mcp).toHaveProperty("legacy")
+      expect(result.mcp.legacy).toEqual({
+        type: "local",
+        command: ["node", "legacy-server.js"],
+      })
+    })
+
+    // Regression: malformed .kilocode/mcp.json must not prevent .kilo/mcp.json from loading
+    test("loads .kilo/mcp.json even when .kilocode/mcp.json is malformed", async () => {
+      await using tmp = await tmpdir({
+        init: async (dir) => {
+          await Bun.write(path.join(dir, ".kilocode", "mcp.json"), "{ corrupt json !!!")
+          await Bun.write(
+            path.join(dir, ".kilo", "mcp.json"),
+            JSON.stringify({
+              mcpServers: {
+                valid: { command: "valid-cmd", args: ["--ok"] },
+              },
+            }),
+          )
+        },
+      })
+
+      const result = await McpMigrator.migrate({
+        projectDir: tmp.path,
+        skipGlobalPaths: true,
+      })
+
+      expect(result.mcp).toHaveProperty("valid")
+      expect(result.mcp.valid).toEqual({
+        type: "local",
+        command: ["valid-cmd", "--ok"],
+      })
+    })
+
+    test(".kilo/mcp.json overrides .kilocode/mcp.json for same server name", async () => {
+      await using tmp = await tmpdir({
+        init: async (dir) => {
+          await Bun.write(
+            path.join(dir, ".kilocode", "mcp.json"),
+            JSON.stringify({
+              mcpServers: {
+                myserver: { command: "old-cmd", args: ["old"] },
+              },
+            }),
+          )
+          await Bun.write(
+            path.join(dir, ".kilo", "mcp.json"),
+            JSON.stringify({
+              mcpServers: {
+                myserver: { command: "new-cmd", args: ["new"] },
+              },
+            }),
+          )
+        },
+      })
+
+      const result = await McpMigrator.migrate({
+        projectDir: tmp.path,
+        skipGlobalPaths: true,
+      })
+
+      expect(result.mcp.myserver).toEqual({
+        type: "local",
+        command: ["new-cmd", "new"],
+      })
+    })
+
+    test("imports disabled servers with enabled: false", async () => {
+      await using tmp = await tmpdir({
+        init: async (dir) => {
+          const settingsDir = path.join(dir, ".kilo")
           await Bun.write(
             path.join(settingsDir, "mcp.json"),
             JSON.stringify({
@@ -213,17 +325,22 @@ describe("McpMigrator", () => {
       })
 
       expect(result.mcp).toHaveProperty("enabled")
-      expect(result.mcp).not.toHaveProperty("disabled")
-      expect(result.skipped).toContainEqual({
-        name: "disabled",
-        reason: "Server is disabled",
+      expect(result.mcp.enabled).toEqual({
+        type: "local",
+        command: ["enabled-cmd"],
+      })
+      expect(result.mcp).toHaveProperty("disabled")
+      expect(result.mcp.disabled).toEqual({
+        type: "local",
+        command: ["disabled-cmd"],
+        enabled: false,
       })
     })
 
     test("warns about alwaysAllow permissions that cannot be migrated", async () => {
       await using tmp = await tmpdir({
         init: async (dir) => {
-          const settingsDir = path.join(dir, ".kilocode")
+          const settingsDir = path.join(dir, ".kilo")
           await Bun.write(
             path.join(settingsDir, "mcp.json"),
             JSON.stringify({
@@ -253,7 +370,7 @@ describe("McpMigrator", () => {
     test("migrates multiple servers correctly", async () => {
       await using tmp = await tmpdir({
         init: async (dir) => {
-          const settingsDir = path.join(dir, ".kilocode")
+          const settingsDir = path.join(dir, ".kilo")
           await Bun.write(
             path.join(settingsDir, "mcp.json"),
             JSON.stringify({
@@ -297,7 +414,7 @@ describe("McpMigrator", () => {
     test("handles empty mcpServers object", async () => {
       await using tmp = await tmpdir({
         init: async (dir) => {
-          const settingsDir = path.join(dir, ".kilocode")
+          const settingsDir = path.join(dir, ".kilo")
           await Bun.write(
             path.join(settingsDir, "mcp.json"),
             JSON.stringify({
@@ -313,13 +430,70 @@ describe("McpMigrator", () => {
       })
 
       expect(Object.keys(result.mcp)).toHaveLength(0)
+      expect(result.available).toBe(false)
+    })
+
+    test("reports availability when a declared server cannot be converted", async () => {
+      await using tmp = await tmpdir({
+        init: async (dir) => {
+          const settingsDir = path.join(dir, ".kilo")
+          await Bun.write(
+            path.join(settingsDir, "mcp.json"),
+            JSON.stringify({
+              mcpServers: {
+                broken: { args: ["--no-command"] },
+              },
+            }),
+          )
+        },
+      })
+
+      const result = await McpMigrator.migrate({
+        projectDir: tmp.path,
+        skipGlobalPaths: true,
+      })
+
+      expect(Object.keys(result.mcp)).toHaveLength(0)
+      expect(result.available).toBe(true)
+    })
+
+    test("merges a project server with a global store server", async () => {
+      await using tmp = await tmpdir({
+        init: async (dir) => {
+          const settingsDir = path.join(dir, ".kilo")
+          await Bun.write(
+            path.join(settingsDir, "mcp.json"),
+            JSON.stringify({ mcpServers: { projectserver: { command: "npx" } } }),
+          )
+        },
+      })
+      await using home = await tmpdir()
+
+      const homedir = spyOn(os, "homedir").mockReturnValue(home.path)
+      // Windows resolves the global storage path from APPDATA first, so point both at the temp home.
+      const appdata = process.env.APPDATA
+      process.env.APPDATA = home.path
+      try {
+        const settings = path.join(KilocodePaths.vscodeGlobalStorage(), "settings", "mcp_settings.json")
+        await fs.mkdir(path.dirname(settings), { recursive: true })
+        await Bun.write(settings, JSON.stringify({ mcpServers: { globalserver: { command: "npx" } } }))
+
+        const result = await McpMigrator.migrate({ projectDir: tmp.path })
+
+        expect(Object.keys(result.mcp).sort()).toEqual(["globalserver", "projectserver"])
+        expect(result.available).toBe(true)
+      } finally {
+        homedir.mockRestore()
+        if (appdata === undefined) delete process.env.APPDATA
+        else process.env.APPDATA = appdata
+      }
     })
 
     // Regression: project-level MCP settings use mcp.json, not mcp_settings.json
-    test("does not read project-level .kilocode/mcp_settings.json", async () => {
+    test("does not read project-level .kilo/mcp_settings.json", async () => {
       await using tmp = await tmpdir({
         init: async (dir) => {
-          const settingsDir = path.join(dir, ".kilocode")
+          const settingsDir = path.join(dir, ".kilo")
           await Bun.write(
             path.join(settingsDir, "mcp_settings.json"),
             JSON.stringify({
@@ -337,6 +511,272 @@ describe("McpMigrator", () => {
       })
 
       expect(Object.keys(result.mcp)).toHaveLength(0)
+    })
+
+    // A skipped global store that declared a server this load cannot cover is named in the
+    // report, so a mode's `mcp` group knows which server it lost. Reading it grants nothing.
+    test("names the server a skipped global store declared without loading it", async () => {
+      await using home = await tmpdir()
+
+      const homedir = spyOn(os, "homedir").mockReturnValue(home.path)
+      // Windows resolves the global storage path from APPDATA first, so point both at the temp home.
+      const appdata = process.env.APPDATA
+      process.env.APPDATA = home.path
+      try {
+        const settings = path.join(KilocodePaths.vscodeGlobalStorage(), "settings", "mcp_settings.json")
+        await fs.mkdir(path.dirname(settings), { recursive: true })
+        await Bun.write(settings, JSON.stringify({ mcpServers: { globalserver: { command: "npx" } } }))
+
+        const result = await McpMigrator.migrate({
+          projectDir: home.path,
+          skipGlobalPaths: true,
+          reportSkippedGlobal: true,
+        })
+
+        expect(result.skippedGlobalServers).toEqual(["globalserver"])
+        expect(Object.keys(result.mcp)).toHaveLength(0)
+        expect(result.available).toBe(false)
+      } finally {
+        homedir.mockRestore()
+        if (appdata === undefined) delete process.env.APPDATA
+        else process.env.APPDATA = appdata
+      }
+    })
+
+    // Skipping global paths stays hermetic: a host whose real global store declares a server
+    // must not change this result, so the report is opt-in and its absence means "not checked".
+    test("does not read a skipped global store unless the report is asked for", async () => {
+      await using home = await tmpdir()
+
+      const homedir = spyOn(os, "homedir").mockReturnValue(home.path)
+      const appdata = process.env.APPDATA
+      process.env.APPDATA = home.path
+      try {
+        const settings = path.join(KilocodePaths.vscodeGlobalStorage(), "settings", "mcp_settings.json")
+        await fs.mkdir(path.dirname(settings), { recursive: true })
+        await Bun.write(settings, JSON.stringify({ mcpServers: { globalserver: { command: "npx" } } }))
+
+        const result = await McpMigrator.migrate({ projectDir: home.path, skipGlobalPaths: true })
+
+        expect(result.skippedGlobalServers).toEqual([])
+        expect(Object.keys(result.mcp)).toHaveLength(0)
+        expect(result.available).toBe(false)
+      } finally {
+        homedir.mockRestore()
+        if (appdata === undefined) delete process.env.APPDATA
+        else process.env.APPDATA = appdata
+      }
+    })
+
+    test("does not report a global store it read", async () => {
+      await using home = await tmpdir()
+
+      const homedir = spyOn(os, "homedir").mockReturnValue(home.path)
+      // Windows resolves the global storage path from APPDATA first, so point both at the temp home.
+      const appdata = process.env.APPDATA
+      process.env.APPDATA = home.path
+      try {
+        const settings = path.join(KilocodePaths.vscodeGlobalStorage(), "settings", "mcp_settings.json")
+        await fs.mkdir(path.dirname(settings), { recursive: true })
+        await Bun.write(settings, JSON.stringify({ mcpServers: { globalserver: { command: "npx" } } }))
+
+        const result = await McpMigrator.migrate({ projectDir: home.path })
+
+        expect(result.skippedGlobalServers).toEqual([])
+        expect(Object.keys(result.mcp)).toEqual(["globalserver"])
+        expect(result.available).toBe(true)
+      } finally {
+        homedir.mockRestore()
+        if (appdata === undefined) delete process.env.APPDATA
+        else process.env.APPDATA = appdata
+      }
+    })
+
+    // A disabled server of the skipped store grants nothing when it is read, so withholding it
+    // from the `mcp` group loses nothing and the group is complete.
+    test("reports nothing for a skipped store whose only server is disabled", async () => {
+      await using home = await tmpdir()
+
+      const homedir = spyOn(os, "homedir").mockReturnValue(home.path)
+      const appdata = process.env.APPDATA
+      process.env.APPDATA = home.path
+      try {
+        const settings = path.join(KilocodePaths.vscodeGlobalStorage(), "settings", "mcp_settings.json")
+        await fs.mkdir(path.dirname(settings), { recursive: true })
+        await Bun.write(settings, JSON.stringify({ mcpServers: { globalserver: { command: "npx", disabled: true } } }))
+
+        const result = await McpMigrator.migrate({
+          projectDir: home.path,
+          skipGlobalPaths: true,
+          reportSkippedGlobal: true,
+        })
+
+        expect(result.skippedGlobalServers).toEqual([])
+        expect(Object.keys(result.mcp)).toHaveLength(0)
+        expect(result.available).toBe(false)
+      } finally {
+        homedir.mockRestore()
+        if (appdata === undefined) delete process.env.APPDATA
+        else process.env.APPDATA = appdata
+      }
+    })
+
+    // An entry the conversion refuses grants nothing when it is read, so the `mcp` group loses
+    // nothing it could have granted.
+    test("reports nothing for a skipped store server that cannot be converted", async () => {
+      await using home = await tmpdir()
+
+      const homedir = spyOn(os, "homedir").mockReturnValue(home.path)
+      const appdata = process.env.APPDATA
+      process.env.APPDATA = home.path
+      try {
+        const settings = path.join(KilocodePaths.vscodeGlobalStorage(), "settings", "mcp_settings.json")
+        await fs.mkdir(path.dirname(settings), { recursive: true })
+        await Bun.write(settings, JSON.stringify({ mcpServers: { broken: { args: ["--no-command"] } } }))
+
+        const result = await McpMigrator.migrate({
+          projectDir: home.path,
+          skipGlobalPaths: true,
+          reportSkippedGlobal: true,
+        })
+
+        expect(result.skippedGlobalServers).toEqual([])
+        expect(Object.keys(result.mcp)).toHaveLength(0)
+      } finally {
+        homedir.mockRestore()
+        if (appdata === undefined) delete process.env.APPDATA
+        else process.env.APPDATA = appdata
+      }
+    })
+
+    // The project store wins the dedup for the same name, so its entry is the one granted and
+    // the skipped store's server is covered: the `mcp` group lost nothing.
+    test("reports nothing for a skipped server the project store also names", async () => {
+      await using tmp = await tmpdir({
+        init: async (dir) => {
+          await fs.mkdir(path.join(dir, ".kilo"), { recursive: true })
+          await Bun.write(
+            path.join(dir, ".kilo", "mcp.json"),
+            JSON.stringify({ mcpServers: { globalserver: { command: "bunx" } } }),
+          )
+        },
+      })
+
+      const homedir = spyOn(os, "homedir").mockReturnValue(tmp.path)
+      const appdata = process.env.APPDATA
+      process.env.APPDATA = tmp.path
+      try {
+        const settings = path.join(KilocodePaths.vscodeGlobalStorage(), "settings", "mcp_settings.json")
+        await fs.mkdir(path.dirname(settings), { recursive: true })
+        await Bun.write(settings, JSON.stringify({ mcpServers: { globalserver: { command: "npx" } } }))
+
+        const result = await McpMigrator.migrate({
+          projectDir: tmp.path,
+          skipGlobalPaths: true,
+          reportSkippedGlobal: true,
+        })
+
+        expect(result.skippedGlobalServers).toEqual([])
+        expect(result.mcp.globalserver).toMatchObject({ command: ["bunx"] })
+        expect(result.available).toBe(true)
+      } finally {
+        homedir.mockRestore()
+        if (appdata === undefined) delete process.env.APPDATA
+        else process.env.APPDATA = appdata
+      }
+    })
+
+    // Coverage is by permission key, not raw name: `a.b` and `a_b` name one `<server>_*` key, so
+    // the project server `a_b` covers the skipped `a.b` and the `mcp` group lost nothing.
+    test("reports nothing for a skipped server whose permission key the project store supplies", async () => {
+      await using tmp = await tmpdir({
+        init: async (dir) => {
+          await fs.mkdir(path.join(dir, ".kilo"), { recursive: true })
+          await Bun.write(
+            path.join(dir, ".kilo", "mcp.json"),
+            JSON.stringify({ mcpServers: { "a_b": { command: "bunx" } } }),
+          )
+        },
+      })
+
+      const homedir = spyOn(os, "homedir").mockReturnValue(tmp.path)
+      const appdata = process.env.APPDATA
+      process.env.APPDATA = tmp.path
+      try {
+        const settings = path.join(KilocodePaths.vscodeGlobalStorage(), "settings", "mcp_settings.json")
+        await fs.mkdir(path.dirname(settings), { recursive: true })
+        await Bun.write(settings, JSON.stringify({ mcpServers: { "a.b": { command: "npx" } } }))
+
+        const result = await McpMigrator.migrate({
+          projectDir: tmp.path,
+          skipGlobalPaths: true,
+          reportSkippedGlobal: true,
+        })
+
+        expect(result.skippedGlobalServers).toEqual([])
+        expect(result.mcp.a_b).toMatchObject({ command: ["bunx"] })
+      } finally {
+        homedir.mockRestore()
+        if (appdata === undefined) delete process.env.APPDATA
+        else process.env.APPDATA = appdata
+      }
+    })
+
+    // A store is parsed straight from JSON, so an entry can be null: the report is asked for over
+    // a hand-edited file, and reading such an entry must not throw away the project servers.
+    test("tolerates a skipped store whose entry is null and keeps the project servers", async () => {
+      await using tmp = await tmpdir({
+        init: async (dir) => {
+          await fs.mkdir(path.join(dir, ".kilo"), { recursive: true })
+          await Bun.write(
+            path.join(dir, ".kilo", "mcp.json"),
+            JSON.stringify({ mcpServers: { projectserver: { command: "bunx" } } }),
+          )
+        },
+      })
+
+      const homedir = spyOn(os, "homedir").mockReturnValue(tmp.path)
+      const appdata = process.env.APPDATA
+      process.env.APPDATA = tmp.path
+      try {
+        const settings = path.join(KilocodePaths.vscodeGlobalStorage(), "settings", "mcp_settings.json")
+        await fs.mkdir(path.dirname(settings), { recursive: true })
+        await Bun.write(settings, JSON.stringify({ mcpServers: { broken: null } }))
+
+        const result = await McpMigrator.migrate({
+          projectDir: tmp.path,
+          skipGlobalPaths: true,
+          reportSkippedGlobal: true,
+        })
+
+        expect(result.skippedGlobalServers).toEqual([])
+        expect(result.mcp.projectserver).toMatchObject({ command: ["bunx"] })
+        expect(result.available).toBe(true)
+      } finally {
+        homedir.mockRestore()
+        if (appdata === undefined) delete process.env.APPDATA
+        else process.env.APPDATA = appdata
+      }
+    })
+
+    // The same hand-edited entry can sit in a project store; it is skipped there too, so the
+    // servers beside it still migrate instead of the whole load throwing.
+    test("skips a project store entry that is not an object and keeps the rest", async () => {
+      await using tmp = await tmpdir({
+        init: async (dir) => {
+          await fs.mkdir(path.join(dir, ".kilo"), { recursive: true })
+          await Bun.write(
+            path.join(dir, ".kilo", "mcp.json"),
+            JSON.stringify({ mcpServers: { broken: null, projectserver: { command: "bunx" } } }),
+          )
+        },
+      })
+
+      const result = await McpMigrator.migrate({ projectDir: tmp.path, skipGlobalPaths: true })
+
+      expect(result.skippedGlobalServers).toEqual([])
+      expect(Object.keys(result.mcp)).toEqual(["projectserver"])
+      expect(result.available).toBe(true)
     })
   })
 
@@ -392,7 +832,7 @@ describe("McpMigrator", () => {
         })
       })
 
-      test("returns null for disabled remote server", () => {
+      test("converts disabled remote server with enabled: false", () => {
         const server = {
           type: "streamable-http",
           url: "http://localhost:4321/mcp",
@@ -401,7 +841,11 @@ describe("McpMigrator", () => {
 
         const result = McpMigrator.convertServer("disabled-remote", server)
 
-        expect(result).toBeNull()
+        expect(result).toEqual({
+          type: "remote",
+          url: "http://localhost:4321/mcp",
+          enabled: false,
+        })
       })
 
       test("omits headers when not provided on remote server", () => {
@@ -432,7 +876,7 @@ describe("McpMigrator", () => {
       test("migrates streamable-http server from project settings", async () => {
         await using tmp = await tmpdir({
           init: async (dir) => {
-            const settingsDir = path.join(dir, ".kilocode")
+            const settingsDir = path.join(dir, ".kilo")
             await Bun.write(
               path.join(settingsDir, "mcp.json"),
               JSON.stringify({
@@ -462,7 +906,7 @@ describe("McpMigrator", () => {
       test("migrates sse server from project settings", async () => {
         await using tmp = await tmpdir({
           init: async (dir) => {
-            const settingsDir = path.join(dir, ".kilocode")
+            const settingsDir = path.join(dir, ".kilo")
             await Bun.write(
               path.join(settingsDir, "mcp.json"),
               JSON.stringify({
@@ -492,7 +936,7 @@ describe("McpMigrator", () => {
       test("migrates mixed stdio and remote servers", async () => {
         await using tmp = await tmpdir({
           init: async (dir) => {
-            const settingsDir = path.join(dir, ".kilocode")
+            const settingsDir = path.join(dir, ".kilo")
             await Bun.write(
               path.join(settingsDir, "mcp.json"),
               JSON.stringify({
@@ -540,7 +984,7 @@ describe("McpMigrator", () => {
       test("migrates remote server with headers and auth", async () => {
         await using tmp = await tmpdir({
           init: async (dir) => {
-            const settingsDir = path.join(dir, ".kilocode")
+            const settingsDir = path.join(dir, ".kilo")
             await Bun.write(
               path.join(settingsDir, "mcp.json"),
               JSON.stringify({
@@ -575,10 +1019,10 @@ describe("McpMigrator", () => {
         })
       })
 
-      test("skips disabled remote servers and records them", async () => {
+      test("imports disabled remote servers with enabled: false", async () => {
         await using tmp = await tmpdir({
           init: async (dir) => {
-            const settingsDir = path.join(dir, ".kilocode")
+            const settingsDir = path.join(dir, ".kilo")
             await Bun.write(
               path.join(settingsDir, "mcp.json"),
               JSON.stringify({
@@ -604,10 +1048,15 @@ describe("McpMigrator", () => {
         })
 
         expect(result.mcp).toHaveProperty("enabled")
-        expect(result.mcp).not.toHaveProperty("disabled")
-        expect(result.skipped).toContainEqual({
-          name: "disabled",
-          reason: "Server is disabled",
+        expect(result.mcp.enabled).toEqual({
+          type: "remote",
+          url: "http://localhost:4321/mcp",
+        })
+        expect(result.mcp).toHaveProperty("disabled")
+        expect(result.mcp.disabled).toEqual({
+          type: "remote",
+          url: "http://localhost:4322/mcp",
+          enabled: false,
         })
       })
     })

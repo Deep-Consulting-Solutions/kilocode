@@ -1,14 +1,21 @@
-
 import * as fs from "fs/promises"
 import * as path from "path"
 import os from "os"
-import type { Config } from "../config/config"
+import type { ConfigCommandV1 } from "@opencode-ai/core/v1/config/command"
+import { InvalidError } from "@opencode-ai/core/v1/config/error"
 import { Filesystem } from "../util/filesystem"
+import { KilocodeMarkdown } from "./config/markdown"
 import { KilocodePaths } from "./paths"
 
 export namespace WorkflowsMigrator {
-  const KILOCODE_WORKFLOWS_DIR = ".kilocode/workflows"
-  const GLOBAL_WORKFLOWS_DIR = path.join(os.homedir(), ".kilocode", "workflows")
+  const home = () => process.env.HOME || process.env.USERPROFILE || os.homedir()
+
+  // .kilocode first (lower precedence), .kilo second (higher precedence / wins)
+  const KILO_WORKFLOWS_DIRS = [".kilocode/workflows", ".kilo/workflows"]
+  const globalWorkflowsDirs = () => [
+    path.join(home(), ".kilocode", "workflows"),
+    path.join(home(), ".kilo", "workflows"),
+  ]
 
   export interface KilocodeWorkflow {
     name: string
@@ -18,7 +25,7 @@ export namespace WorkflowsMigrator {
   }
 
   export interface MigrationResult {
-    commands: Record<string, Config.Command>
+    commands: Record<string, ConfigCommandV1.Info>
     warnings: string[]
   }
 
@@ -48,12 +55,30 @@ export namespace WorkflowsMigrator {
     return undefined
   }
 
-  async function loadWorkflowsFromDir(dir: string, source: "global" | "project"): Promise<KilocodeWorkflow[]> {
+  async function loadWorkflowsFromDir(
+    dir: string,
+    source: "global" | "project",
+    root?: string,
+    warnings: string[] = [],
+  ): Promise<KilocodeWorkflow[]> {
     if (!(await Filesystem.isDir(dir))) return []
     const files = await findWorkflowFiles(dir)
     const workflows: KilocodeWorkflow[] = []
     for (const file of files) {
-      const content = await fs.readFile(file, "utf-8")
+      const options = {
+        trusted: source === "global",
+        fileScope: source === "project" && root ? { root, source: file } : undefined,
+      }
+      const content = await KilocodeMarkdown.read(file, options)
+        .then((text) => KilocodeMarkdown.substitute(text, file, options))
+        .catch((err) => {
+          const message = InvalidError.isInstance(err) ? err.data.message : undefined
+          warnings.push(
+            `Skipped workflow '${extractNameFromFilename(file)}': ${message ?? (err instanceof Error ? err.message : String(err))}`,
+          )
+          return undefined
+        })
+      if (content === undefined) continue
       workflows.push({
         name: extractNameFromFilename(file),
         path: file,
@@ -64,26 +89,33 @@ export namespace WorkflowsMigrator {
     return workflows
   }
 
-  export async function discoverWorkflows(projectDir: string, skipGlobalPaths?: boolean): Promise<KilocodeWorkflow[]> {
+  export async function discoverWorkflows(
+    projectDir: string,
+    skipGlobalPaths?: boolean,
+    warnings: string[] = [],
+  ): Promise<KilocodeWorkflow[]> {
     const workflows: KilocodeWorkflow[] = []
 
     if (!skipGlobalPaths) {
       // 1. VSCode extension global storage (primary location for global workflows)
       const vscodeWorkflowsDir = path.join(KilocodePaths.vscodeGlobalStorage(), "workflows")
-      workflows.push(...(await loadWorkflowsFromDir(vscodeWorkflowsDir, "global")))
+      workflows.push(...(await loadWorkflowsFromDir(vscodeWorkflowsDir, "global", undefined, warnings)))
 
-      // 2. Home directory ~/.kilocode/workflows (fallback/alternative location)
-      workflows.push(...(await loadWorkflowsFromDir(GLOBAL_WORKFLOWS_DIR, "global")))
+      // 2. Home directories ~/.kilocode/workflows and ~/.kilo/workflows
+      for (const dir of globalWorkflowsDirs()) {
+        workflows.push(...(await loadWorkflowsFromDir(dir, "global", undefined, warnings)))
+      }
     }
 
-    // 3. Project workflows (.kilocode/workflows/)
-    const projectWorkflowsDir = path.join(projectDir, KILOCODE_WORKFLOWS_DIR)
-    workflows.push(...(await loadWorkflowsFromDir(projectWorkflowsDir, "project")))
+    // 3. Project workflows (.kilo/workflows/ and .kilocode/workflows/)
+    for (const dir of KILO_WORKFLOWS_DIRS) {
+      workflows.push(...(await loadWorkflowsFromDir(path.join(projectDir, dir), "project", projectDir, warnings)))
+    }
 
     return workflows
   }
 
-  export function convertToCommand(workflow: KilocodeWorkflow): Config.Command {
+  export function convertToCommand(workflow: KilocodeWorkflow): ConfigCommandV1.Info {
     return {
       template: workflow.content,
       description: extractDescription(workflow.content) ?? `Workflow: ${workflow.name}`,
@@ -96,9 +128,9 @@ export namespace WorkflowsMigrator {
     skipGlobalPaths?: boolean
   }): Promise<MigrationResult> {
     const warnings: string[] = []
-    const commands: Record<string, Config.Command> = {}
+    const commands: Record<string, ConfigCommandV1.Info> = {}
 
-    const workflows = await discoverWorkflows(options.projectDir, options.skipGlobalPaths)
+    const workflows = await discoverWorkflows(options.projectDir, options.skipGlobalPaths, warnings)
 
     // Deduplicate by name (project takes precedence over global)
     const workflowsByName = new Map<string, KilocodeWorkflow>()

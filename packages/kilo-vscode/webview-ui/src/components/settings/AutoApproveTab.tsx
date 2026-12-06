@@ -1,136 +1,66 @@
-import { Component, For, createMemo } from "solid-js"
-import { Select } from "@kilocode/kilo-ui/select"
+import { Component, createMemo } from "solid-js"
 import { Card } from "@kilocode/kilo-ui/card"
+import { TextField } from "@kilocode/kilo-ui/text-field"
+
 import { useConfig } from "../../context/config"
 import { useLanguage } from "../../context/language"
-import type { PermissionLevel } from "../../types/messages"
-
-const TOOLS = [
-  "read",
-  "edit",
-  "glob",
-  "grep",
-  "list",
-  "bash",
-  "task",
-  "skill",
-  "lsp",
-  "todoread",
-  "todowrite",
-  "webfetch",
-  "websearch",
-  "codesearch",
-  "external_directory",
-  "doom_loop",
-] as const
-
-interface LevelOption {
-  value: PermissionLevel
-  labelKey: string
-}
-
-const LEVEL_OPTIONS: LevelOption[] = [
-  { value: "allow", labelKey: "settings.autoApprove.level.allow" },
-  { value: "ask", labelKey: "settings.autoApprove.level.ask" },
-  { value: "deny", labelKey: "settings.autoApprove.level.deny" },
-]
+import PermissionEditor from "./PermissionEditor"
+import { DEFAULT_RULES } from "./permission-utils"
+import SettingsRow from "./SettingsRow"
 
 const AutoApproveTab: Component = () => {
-  const { config, updateConfig } = useConfig()
+  const { config, settings, updateConfig, updateSetting } = useConfig()
   const language = useLanguage()
 
   const permissions = createMemo(() => config().permission ?? {})
+  const cost = createMemo(() => {
+    const value = settings().maxCost
+    return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.ceil(value) : 0
+  })
 
-  const getLevel = (tool: string): PermissionLevel => {
-    return permissions()[tool] ?? permissions()["*"] ?? "ask"
-  }
-
-  const setPermission = (tool: string, level: PermissionLevel) => {
-    updateConfig({
-      permission: { ...permissions(), [tool]: level },
-    })
-  }
-
-  const setAll = (level: PermissionLevel) => {
-    const updated: Record<string, PermissionLevel> = {}
-    for (const tool of TOOLS) {
-      updated[tool] = level
+  const updateCost = (value: string) => {
+    const trimmed = value.trim()
+    if (!trimmed) {
+      updateSetting("maxCost", 0)
+      return
     }
-    updateConfig({ permission: updated })
+    if (!/^\d+$/.test(trimmed)) return
+    const next = Number(trimmed)
+    if (Number.isFinite(next) && next >= 0) updateSetting("maxCost", next)
   }
 
   return (
-    <div data-component="auto-approve-settings">
-      {/* Set All control */}
+    <div>
       <Card>
-        <div
-          data-slot="settings-row"
-          style={{ display: "flex", "align-items": "center", "justify-content": "space-between", padding: "8px 0" }}
+        <SettingsRow
+          title={language.t("settings.autoApprove.maxCost.title")}
+          description={language.t("settings.autoApprove.maxCost.description")}
+          last
         >
-          <span style={{ "font-weight": "600" }}>{language.t("settings.autoApprove.setAll")}</span>
-          <Select
-            options={LEVEL_OPTIONS}
-            value={(o) => o.value}
-            label={(o) => language.t(o.labelKey)}
-            onSelect={(option) => option && setAll(option.value)}
-            variant="secondary"
-            size="small"
-            triggerVariant="settings"
-            placeholder={language.t("common.choose")}
+          <TextField
+            type="number"
+            inputMode="numeric"
+            min="0"
+            step="1"
+            value={cost() ? String(cost()) : ""}
+            placeholder="5"
+            onChange={updateCost}
+            hideLabel
+            label={language.t("settings.autoApprove.maxCost.title")}
           />
-        </div>
+        </SettingsRow>
       </Card>
 
-      <div style={{ "margin-top": "12px" }} />
+      <div style={{ height: "12px" }} />
 
-      {/* Tool permission list */}
-      <Card>
-        <For each={[...TOOLS]}>
-          {(tool, index) => (
-            <div
-              data-slot="settings-row"
-              style={{
-                display: "flex",
-                "align-items": "center",
-                "justify-content": "space-between",
-                padding: "8px 0",
-                "border-bottom": index() < TOOLS.length - 1 ? "1px solid var(--border-weak-base)" : "none",
-              }}
-            >
-              <div style={{ flex: 1, "min-width": 0 }}>
-                <div
-                  style={{
-                    "font-family": "var(--vscode-editor-font-family, monospace)",
-                    "font-size": "12px",
-                    "text-transform": "capitalize",
-                  }}
-                >
-                  {tool}
-                </div>
-                <div
-                  style={{
-                    "font-size": "12px",
-                    color: "var(--text-weak-base, var(--vscode-descriptionForeground))",
-                    "margin-top": "2px",
-                  }}
-                >
-                  {language.t(`settings.autoApprove.tool.${tool}`)}
-                </div>
-              </div>
-              <Select
-                options={LEVEL_OPTIONS}
-                current={LEVEL_OPTIONS.find((o) => o.value === getLevel(tool))}
-                value={(o) => o.value}
-                label={(o) => language.t(o.labelKey)}
-                onSelect={(option) => option && setPermission(tool, option.value)}
-                variant="secondary"
-                size="small"
-                triggerVariant="settings"
-              />
-            </div>
-          )}
-        </For>
-      </Card>
+      <PermissionEditor
+        permissions={permissions()}
+        rules={DEFAULT_RULES}
+        description={language.t("settings.autoApprove.description")}
+        inherited
+        showDefaultLevel
+        onChange={(patch) => updateConfig({ permission: patch })}
+      />
     </div>
   )
 }
